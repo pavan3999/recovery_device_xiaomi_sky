@@ -51,15 +51,35 @@ jobs:
             || echo "::warning::audio HAL binary is not committed - the image will have no audio"
 
       - name: Free runner disk space
-        uses: easimon/maximize-build-space@master
-        with:
-          root-reserve-mb: 40960
-          swap-size-mb: 16384
-          remove-dotnet: "true"
-          remove-android: "true"
-          remove-haskell: "true"
-          remove-codeql: "true"
-          remove-docker-images: "true"
+        # Not easimon/maximize-build-space: it mounts the enlarged volume over
+        # /usr and the workspace, and this build keeps its source in
+        # /home/runner/android, so apt ended up on a near-empty root fs.
+        run: |
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache \
+            /opt/az \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium \
+            /opt/google/chrome \
+            /opt/microsoft/msedge \
+            /usr/local/lib/node_modules
+          docker image prune -af 2>/dev/null | tail -n 1 || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Add swap for Soong
+        run: |
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
 
       - name: Install build dependencies
         run: |
