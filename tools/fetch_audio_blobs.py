@@ -46,11 +46,29 @@ COPY_TREES = [
 LIB_DIRS = ("vendor/lib64", "vendor/lib64/hw")
 
 # The audio HAL dlopens its implementation, so name matching is what finds it.
-# Over-matching costs a couple of MiB; under-matching costs a dead HAL.
+# Keep this list tight: every name here is copied, and chasing DT_NEEDED from a
+# loose match ("pal" matching libpalclient, or libeffects pulling in the camera
+# and radio stacks) drags in a hundred MiB of unrelated blobs.
 AUDIO_LIB_PATTERNS = (
-    "audio", "agm", "ar-", "pal", "adi", "ats", "lx-osal", "spkrprot",
-    "a2dp", "acdb", "adm", "hwdepcal", "sndcardparser", "audioroute",
+    "android.hardware.audio",
+    "android.hardware.bluetooth.audio",
+    "vendor.qti.hardware.pal",
+    "vendor.qti.hardware.AGMIPC",
+    "vendor.qti.hardware.audiohalext",
+    "vendor.qti.hardware.bluetooth_audio",
+    "com.qualcomm.qti.bluetooth_audio",
+    "btaudio_offload_if",
+    "libagm", "libar-", "libats", "libadm", "liblx-", "libpal",
+    "libspkrprot", "libhwdepcal", "libsndcardparser", "libaudio_log_utils",
+    "libtinycompress", "libalsautils", "libeffects", "libfmpal",
+    "libkaraokepal", "libaudiocloudctrl", "libbitmlengine",
+    "libmediautils_vendor", "libnbaio_mono", "libbluetooth_audio_session",
+    "audio.primary", "audio.bluetooth", "audio.usb", "audio.r_submix",
 )
+
+
+def allowed_lib(name):
+    return any(p in name for p in AUDIO_LIB_PATTERNS)
 
 # Codec2 audio decoding (compressed offload) needs the stagefright stack, which
 # a recovery ramdisk does not carry. Skip it unless you actually want offload.
@@ -176,7 +194,6 @@ def main():
                 continue
             if any(p in name for p in AUDIO_LIB_PATTERNS):
                 take(os.path.join(libdir, name))
-
     for tree in COPY_TREES:
         d = os.path.join(stock, tree)
         if not os.path.isdir(d):
@@ -186,7 +203,8 @@ def main():
                 rel = os.path.relpath(os.path.join(dirpath, name), stock)
                 take(rel)
 
-    # 2. ELF dependency closure over the vendor library directories
+    # 2. ELF dependency closure, restricted to the audio stack: anything else is
+    # a system library the recovery ramdisk already has
     queue = [r for r in copied if "/bin/" in r or r.endswith(".so")]
     seen = set(queue)
     while queue:
@@ -195,6 +213,9 @@ def main():
             if soname in seen:
                 continue
             seen.add(soname)
+            if not allowed_lib(soname):
+                missing.add(soname)
+                continue
             for libdir in LIB_DIRS:
                 cand = os.path.join(libdir, soname)
                 if os.path.exists(os.path.join(stock, cand)):
