@@ -18,8 +18,9 @@ What it copies:
   * vendor/etc/audio_effects*.xml
   * vendor/etc/mixer_paths*.xml
   * vendor/etc/acdbdata/**                   (ADIE/ACDB calibration - needed for real volume)
-  * every shared library those binaries need, resolved through DT_NEEDED, from
-    vendor/lib64 and vendor/lib64/hw.
+  * the audio libraries, matched by name, plus everything those need through
+    DT_NEEDED. The HAL binary only dlopen()s its impl library, so resolving
+    DT_NEEDED from the binary alone would miss the whole audio stack.
 
 It prints a size report at the end so you can see whether it still fits in
 BOARD_RECOVERYIMAGE_PARTITION_SIZE.
@@ -43,6 +44,17 @@ COPY_TREES = [
 ]
 
 LIB_DIRS = ("vendor/lib64", "vendor/lib64/hw")
+
+# The audio HAL dlopens its implementation, so name matching is what finds it.
+# Over-matching costs a couple of MiB; under-matching costs a dead HAL.
+AUDIO_LIB_PATTERNS = (
+    "audio", "agm", "ar-", "pal", "adi", "ats", "lx-osal", "spkrprot",
+    "a2dp", "acdb", "adm", "hwdepcal", "sndcardparser", "audioroute",
+)
+
+# Codec2 audio decoding (compressed offload) needs the stagefright stack, which
+# a recovery ramdisk does not carry. Skip it unless you actually want offload.
+EXCLUDE = ("c2audio", "libcodec2", "libqc2audio")
 
 
 def elf_needed(path):
@@ -103,14 +115,25 @@ def copy_file(src, dst):
         os.symlink(os.readlink(src), dst)
     else:
         shutil.copy2(src, dst)
+        # stock vendor binaries are often 0700/0750; init runs them as
+        # audioserver, so they have to be readable and executable by everyone
+        os.chmod(dst, 0o755 if "/bin/" in dst else 0o644)
     return os.path.getsize(src) if os.path.exists(src) else 0
 
 
 def main():
-    if len(sys.argv) != 3:
+    argv = sys.argv[1:]
+    props_out = None
+    rest = []
+    for a in argv:
+        if a.startswith("--props-out="):
+            props_out = a.split("=", 1)[1]
+        else:
+            rest.append(a)
+    if len(rest) != 2:
         print(__doc__)
         return 2
-    stock, root = sys.argv[1], sys.argv[2]
+    stock, root = rest
     if not os.path.isdir(os.path.join(stock, "vendor")):
         print("error: %s has no vendor/ directory" % stock)
         return 1
@@ -135,8 +158,24 @@ def main():
             src = os.path.join(stock, rel_dir, name)
             if not (os.path.isfile(src) or os.path.islink(src)):
                 continue        # e.g. the acdbdata/ directory itself
+            if any(x in name for x in EXCLUDE):
+                continue
             if any(n in name for n in needles):
                 take(os.path.join(rel_dir, name))
+
+    # 1b. the audio libraries themselves - see AUDIO_LIB_PATTERNS
+    for libdir in LIB_DIRS:
+        d = os.path.join(stock, libdir)
+        if not os.path.isdir(d):
+            continue
+        for name in sorted(os.listdir(d)):
+            src = os.path.join(d, name)
+            if not (os.path.isfile(src) or os.path.islink(src)):
+                continue
+            if any(x in name for x in EXCLUDE):
+                continue
+            if any(p in name for p in AUDIO_LIB_PATTERNS):
+                take(os.path.join(libdir, name))
 
     for tree in COPY_TREES:
         d = os.path.join(stock, tree)
@@ -191,10 +230,16 @@ def main():
     for rel in sorted(copied):
         print("  + %s" % rel)
     if props:
-        print("\nprops the stock HAL reads - paste the ones you are missing "
-              "into vendor.prop:")
-        for line in sorted(set(props)):
-            print("  %s" % line)
+        if props_out:
+            with open(props_out, "w") as f:
+                f.write("\n".join(sorted(set(props))) + "\n")
+            print("\n%d props written to %s - append them to vendor.prop"
+                  % (len(set(props)), props_out))
+        else:
+            print("\nprops the stock HAL reads - paste the ones you are missing "
+                  "into vendor.prop (or rerun with --props-out=FILE):")
+            for line in sorted(set(props)):
+                print("  %s" % line)
     print("\n%d files, %.1f MiB" % (len(copied), total / (1024 * 1024)))
     if missing:
         print("\nnot in the stock vendor tree (assumed to come from the system "

@@ -8,16 +8,19 @@
 # Runs as u:r:recovery:s0 like the other stock vendor services in this tree,
 # so no vendor sepolicy has to be added to the recovery ramdisk.
 
-# Some stock QTI builds ship the binary as android.hardware.audio.service_64
-# with a plain-name symlink next to it; tools/fetch_audio_blobs.py copies
-# whatever names exist, so keep this path in sync with what it printed.
-service aera-audio-hal /vendor/bin/hw/android.hardware.audio.service
+# This build ships the binary as android.hardware.audio.service_64 with no
+# plain-name symlink, so the path below is the _64 one. tools/fetch_audio_blobs.py
+# prints exactly what it copied - keep the two in sync.
+service aera-audio-hal /vendor/bin/hw/android.hardware.audio.service_64
     class hal
     user audioserver
     group audio
     disabled
     seclabel u:r:recovery:s0
     setenv LD_LIBRARY_PATH /vendor/lib64:/vendor/lib64/hw:/system/lib64:/sbin
+    # the stock _64.rc in vendor/etc/init also defines this service under the
+    # vendor.audio-hal name; init logs a duplicate-name error if both are used,
+    # so delete that file if you would rather start the stock definition.
     stdio_to_kmsg
 
 # The sound card only exists once machine_dlkm/wcd937x_dlkm are in (they are
