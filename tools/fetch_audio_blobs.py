@@ -167,11 +167,19 @@ def main():
 
     # 3. the audio related build.prop lines the HAL expects
     props = []
-    for rel in ("vendor/build.prop", "vendor/odm/etc/build.prop"):
+    for rel in ("vendor/build.prop", "vendor/odm/etc/build.prop",
+                "vendor/odm/build.prop"):
         p = os.path.join(stock, rel)
         if not os.path.isfile(p):
             continue
-        with open(p, errors="replace") as f:
+        try:
+            f = open(p, errors="replace")
+        except OSError as e:
+            # e.g. /vendor/odm pulled without root: not fatal, vendor/build.prop
+            # already carries the interesting lines
+            print("  ! skipped %s (%s)" % (rel, e.strerror or e))
+            continue
+        with f:
             for line in f:
                 low = line.lower()
                 if line.startswith("#") or "=" not in line:
