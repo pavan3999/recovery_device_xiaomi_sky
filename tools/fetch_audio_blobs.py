@@ -33,8 +33,9 @@ import sys
 COPY_GLOBS = [
     ("vendor/bin/hw", ("audio",)),
     ("vendor/etc/init", ("audio",)),
-    ("vendor/etc", ("audio_effects.xml", "audio_effects_sec.xml",
-                    "mixer_paths.xml", "audio_policy_configuration.xml")),
+    # substring match: mixer_paths_wcd937x.xml, audio_effects_sec.xml, ...
+    ("vendor/etc", ("audio_effects", "mixer_paths", "audio_policy",
+                    "audio_route", "acdb")),
 ]
 COPY_TREES = [
     "vendor/etc/audio",
@@ -131,6 +132,9 @@ def main():
         if not os.path.isdir(d):
             continue
         for name in sorted(os.listdir(d)):
+            src = os.path.join(stock, rel_dir, name)
+            if not (os.path.isfile(src) or os.path.islink(src)):
+                continue        # e.g. the acdbdata/ directory itself
             if any(n in name for n in needles):
                 take(os.path.join(rel_dir, name))
 
