@@ -1,0 +1,1704 @@
+# ============================================================
+# Credits
+#   - heppysingh
+#   - azzyc
+#   - all contributors 
+# ============================================================
+
+name: Build AERA recovery sky eees
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_tree_url:
+        description: "Device tree repository"
+        required: true
+        default: https://github.com/pavan3999/recovery_device_xiaomi_sky.git
+        type: string
+
+      device_tree_branch:
+        description: "Device tree branch"
+        required: true
+        default: audio-support
+        type: string
+
+      nuke_volume_keys:
+        description: "Disable the hardware volume keys (no overlay, no audio volume file updates)"
+        required: false
+        default: true
+        type: boolean
+
+      aera_lite_patch:
+        description: "Apply the lite UI patch embedded in this workflow (lighter UI for weak GPUs). Files are located automatically in the synced tree"
+        required: false
+        default: true
+        type: boolean
+
+      aera_pipeline_patch:
+        description: "Apply the pipelined-present patch (GPU/vsync waits move to a helper thread). Requires the lite UI patch"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  recovery:
+    if: github.event.repository.owner.id == github.event.sender.id
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: write
+
+    env:
+      SYNC_URL: https://github.com/AERA-Recovery/android_manifest.git
+      MANIFEST_BRANCH: "aera-16.0"
+      SRC_DIR: aera
+      DEVICE_TREE_URL: ${{ inputs.device_tree_url }}
+      DEVICE_TREE_BRANCH: ${{ inputs.device_tree_branch }}
+      DEVICE_TREE_WEB: https://github.com/pavan3999/recovery_device_xiaomi_sky
+      DEVICE_PATH: device/xiaomi/sky
+      DEVICE_NAME: sky
+      MAKEFILE_NAME: twrp_sky-bp2a-eng
+      BUILD_TARGET: recovery
+      TZ: Asia/Kolkata
+      USE_CCACHE: "1"
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 4G
+      CCACHE_COMPILERCHECK: content
+
+    steps:
+    - name: Cleanup
+      timeout-minutes: 15
+      uses: rokibhasansagar/slimhub_actions@main
+
+    - name: Prepare the build environment
+      run: |
+        sudo apt-get update
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq \
+          git python3 tar aria2 ccache
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq \
+          linux-modules-extra-$(uname -r) || \
+          echo "linux-modules-extra-$(uname -r) unavailable; continuing without it"
+        curl -fL --retry 3 --retry-delay 5 --connect-timeout 20 --max-time 120 -O "https://gitlab.com/OrangeFox/misc/scripts/-/raw/master/setup/android_build_env.sh"
+        sudo bash android_build_env.sh
+
+    - name: Restore compiler cache
+      id: ccache_restore
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ${{ env.MANIFEST_BRANCH }}-sky-ccache
+      continue-on-error: true
+
+    - name: Install OpenJDK
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'zulu'
+        java-version: '17'
+
+    - name: Set swap space
+      timeout-minutes: 15
+      uses: pierotofy/set-swap-space@master
+      with:
+        swap-size-gb: 30
+
+    - name: Enable zram
+      run: |
+        # Extra compressed swap so soong/ninja don't get OOM-killed.
+        # Non-fatal: the build continues on plain swap if zram is unavailable.
+        if sudo modprobe zram; then
+          ZRAM_DEV=$(sudo zramctl --find --size 12G --algorithm zstd) && \
+          sudo mkswap "$ZRAM_DEV" && \
+          sudo swapon -p 100 "$ZRAM_DEV" || \
+          echo "::warning::zram setup failed; continuing without it."
+        else
+          echo "::warning::zram module unavailable; continuing without it."
+        fi
+        swapon --show
+
+    - name: Sync AERA sources
+      run: |
+        mkdir -p "$GITHUB_WORKSPACE/${{ env.SRC_DIR }}"
+        cd "$GITHUB_WORKSPACE/${{ env.SRC_DIR }}"
+        repo init --depth=1 -u ${{ env.SYNC_URL }} -b ${{ env.MANIFEST_BRANCH }}
+        repo sync -c --force-sync --no-clone-bundle --no-tags -j$(nproc)
+
+    - name: AERA - apply UI patches (lite UI, pipelined present)
+      if: ${{ inputs.aera_lite_patch || inputs.aera_pipeline_patch }}
+      env:
+        LITE: ${{ inputs.aera_lite_patch }}
+        PIPELINE: ${{ inputs.aera_pipeline_patch }}
+      run: |
+        # Both patches name their files as <source-tree>/<path-inside-tree>
+        # (e.g. android_external_lvgl-aera-16.0/src/draw/...). Nothing here
+        # hardcodes where the manifest puts those trees: every file is searched
+        # for under $SRC_DIR (skipping .repo/.git/out/prebuilts), and the one
+        # directory that contains ALL of a tree's files is used, so copies of
+        # lv_conf.h in device trees or out/ cannot be picked by mistake.
+        # Each patch is dry-run before it is applied and any drift fails the
+        # build. Patches are applied in order and layer on the same files, so
+        # a later patch that is already applied supersedes the earlier ones:
+        # re-running on a patched tree is a no-op.
+        # Runs before the other AERA patch steps so its context is pristine.
+        # Both patches are embedded below, so no extra file is needed.
+        #   lite     : lighter effects, layer pooling, byte cache, CPU boost fix
+        #   pipeline : GPU/vsync waits moved to a helper thread (builds on lite)
+        if [ "$PIPELINE" = "true" ] && [ "$LITE" != "true" ]; then
+          echo "::error::aera_pipeline_patch builds on aera_lite_patch - enable both"
+          exit 1
+        fi
+        cat > "$RUNNER_TEMP/aera_apply_patches.py" <<'AERA_PY'
+        import os, re, subprocess, sys
+        from collections import defaultdict
+
+        src = os.environ["SRC_DIR"]
+        patch_files = os.environ["PATCH_FILES"].split()  # applied in this order
+        SKIP = {".repo", ".git", "out", "prebuilts", "toolchain", "node_modules"}
+
+
+        def die(msg):
+            sys.exit("::error::" + msg)
+
+
+        def parse(path):
+            """-> [(top_dir, rel_path, diff_text)] one entry per patched file."""
+            if not os.path.isfile(path):
+                die(f"patch file not found: {path}")
+            text = open(path, encoding="utf-8", errors="surrogateescape").read()
+            out = []
+            for part in re.split(r"(?m)^(?=--- a/)", text):
+                m = re.match(r"--- a/([^/\n]+)/([^\n\t]+)", part)
+                if m:
+                    out.append((m.group(1), m.group(2).strip(), part))
+            if not out:
+                die(f"no per-file sections found in {path}")
+            return out
+
+
+        patches = [(os.path.basename(f), parse(f)) for f in patch_files]
+
+        # ---- index the synced tree once, for every file of every patch ------------
+        wanted = defaultdict(set)  # basename -> {(top, rel)}
+        for _, sections in patches:
+            for top, rel, _ in sections:
+                wanted[os.path.basename(rel)].add((top, rel))
+
+        roots = defaultdict(lambda: defaultdict(set))  # top -> rel -> {root dirs}
+        for dirpath, dirnames, filenames in os.walk(src):
+            dirnames[:] = [d for d in dirnames if d not in SKIP]
+            for fn in filenames:
+                for top, rel in wanted.get(fn, ()):
+                    full = os.path.join(dirpath, fn).replace(os.sep, "/")
+                    if full.endswith("/" + rel):
+                        roots[top][rel].add(full[: -len(rel)].rstrip("/") or "/")
+
+
+        def tokens(top):
+            # android_external_lvgl-aera-16.0 -> {external, lvgl}
+            return {x for x in re.split(r"[_\-.]", top)
+                    if x and not x.isdigit() and x not in ("android", "aera")}
+
+
+        # ---- one root per source tree: the directory holding ALL of its files -----
+        chosen = {}
+        for top in sorted({t for _, secs in patches for t, _, _ in secs}):
+            rels = sorted({r for _, secs in patches for t, r, _ in secs if t == top})
+            missing = [r for r in rels if not roots[top].get(r)]
+            if missing:
+                die(f"[{top}] not found anywhere under {src}: " + ", ".join(missing))
+            common = set.intersection(*(roots[top][r] for r in rels))
+            if not common:
+                die(f"[{top}] files exist but not all under one directory; "
+                    f"candidates: { {r: sorted(roots[top][r]) for r in rels} }")
+            if len(common) > 1:
+                want = tokens(top)
+                score = {c: sum(1 for w in want if w in c.lower()) for c in common}
+                best = max(score.values())
+                common = {c for c in common if score[c] == best}
+            if len(common) != 1:
+                die(f"[{top}] ambiguous location: {sorted(common)}")
+            chosen[top] = common.pop()
+            print(f"[{top}] -> {chosen[top]}")
+
+        BASE = ["patch", "--batch", "--no-backup-if-mismatch", "-p2"]
+
+
+        def run(args, diff, cwd):
+            return subprocess.run(args, input=diff.encode("utf-8", "surrogateescape"),
+                                  cwd=cwd, capture_output=True)
+
+
+        def state(top, diff):
+            # NOTE: `patch -R --dry-run` is NOT a usable "already applied" test: in
+            # batch mode it prints "Unreversed patch detected! Ignoring -R" and then
+            # dry-runs forward, exiting 0. A forward dry-run is reliable instead: an
+            # already-applied file exits non-zero with "previously applied", no FAILED.
+            r = run(BASE + ["--forward", "--dry-run"], diff, chosen[top])
+            out = r.stdout.decode(errors="replace")
+            if r.returncode == 0:
+                return "todo", out
+            if "previously applied" in out and "FAILED" not in out:
+                return "done", out
+            return "bad", out
+
+
+        # ---- a later patch that is fully applied supersedes the earlier ones ------
+        # (patches layer on the same files, so an earlier patch's hunks no longer
+        # match once a later one has rewritten that region)
+        last_done = -1
+        for i, (_, sections) in enumerate(patches):
+            if all(state(top, diff)[0] == "done" for top, _, diff in sections):
+                last_done = i
+
+        report = []
+        for i, (name, sections) in enumerate(patches):
+            if i <= last_done:
+                print(f"already applied: {name}")
+                report.append((name, 0, len(sections)))
+                continue
+            # state is checked now, after any earlier patch in this run has landed
+            plan = []
+            for top, rel, diff in sections:
+                st, out = state(top, diff)
+                if st == "todo":
+                    plan.append((top, rel, diff))
+                elif st == "done":
+                    print(f"already applied: {rel}")
+                else:
+                    print(out)
+                    die(f"{name}: hunk(s) do not apply to {chosen[top]}/{rel} "
+                        f"(upstream changed, or file only partly patched)")
+            for top, rel, diff in plan:
+                r = run(BASE + ["--forward"], diff, chosen[top])
+                print(r.stdout.decode(errors="replace").strip())
+                if r.returncode != 0:
+                    die(f"{name}: failed applying {rel}")
+            print(f"{name}: {len(plan)} applied, {len(sections) - len(plan)} already present")
+            report.append((name, len(plan), len(sections) - len(plan)))
+
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a") as fh:
+                fh.write("### AERA patches\n\n| source tree | located at |\n|---|---|\n")
+                for top, root in sorted(chosen.items()):
+                    fh.write(f"| `{top}` | `{root}` |\n")
+                fh.write("\n| patch | files patched | already present |\n|---|---|---|\n")
+                for name, done, present in report:
+                    fh.write(f"| `{name}` | {done} | {present} |\n")
+        AERA_PY
+
+        PATCHES=""
+        if [ "$LITE" = "true" ]; then
+        cat > "$RUNNER_TEMP/aera-lite-combined.patch" <<'AERA_LITE_EOF'
+        --- a/android_external_lvgl-aera-16.0/src/draw/opengles/lv_draw_opengles.c
+        +++ b/android_external_lvgl-aera-16.0/src/draw/opengles/lv_draw_opengles.c
+        @@ -10,12 +10,15 @@
+         #include "lv_draw_opengles.h"
+         #if LV_USE_DRAW_OPENGLES
+         
+        +#include <time.h>
+        +
+         #if LV_USE_DRAW_NANOVG
+             #error "LV_USE_DRAW_NANOVG and LV_USE_DRAW_OPENGLES cannot be enabled at the same time. Disable one of them in lv_conf.h or Kconfig."
+         #endif
+         
+         #include "../lv_draw_private.h"
+         #include "../../misc/cache/lv_cache_entry_private.h"
+        +#include "../../misc/cache/lv_cache_private.h"
+         #include "../../drivers/opengles/lv_opengles_debug.h"
+         #include "../../drivers/opengles/lv_opengles_texture.h"
+         #include "../../drivers/opengles/lv_opengles_driver.h"
+        @@ -39,6 +42,10 @@
+         
+         #define DRAW_UNIT_ID_OPENGLES 6
+         
+        +#ifndef LV_DRAW_OPENGLES_TEXTURE_CACHE_BYTES
+        +    #define LV_DRAW_OPENGLES_TEXTURE_CACHE_BYTES (64 * 1024 * 1024)
+        +#endif
+        +
+         /**********************
+          *      TYPEDEFS
+          **********************/
+        @@ -78,6 +85,7 @@
+         } draw_dsc_key_t;
+         
+         typedef struct {
+        +    lv_cache_slot_size_t slot;  /* must stay first: the byte-budget LRU reads slot.size */
+             draw_dsc_key_t draw_dsc;
+             int32_t w;
+             int32_t h;
+        @@ -120,6 +128,39 @@
+         
+         static lv_draw_opengles_unit_t * g_unit;
+         static bool runtime_enabled;
+        +static lv_draw_opengles_stats_t g_stats;
+        +static void aera_layer_pool_flush(void);
+        +
+        +static uint32_t now_us(void)
+        +{
+        +    struct timespec ts;
+        +    clock_gettime(CLOCK_MONOTONIC, &ts);
+        +    return (uint32_t)((uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL);
+        +}
+        +
+        +void lv_draw_opengles_take_stats(lv_draw_opengles_stats_t * out)
+        +{
+        +    if(out) *out = g_stats;
+        +    lv_memzero(&g_stats, sizeof(g_stats));
+        +}
+        +
+        +/* The opacity of every cached primitive is applied by the final textured quad
+        + * instead of being baked into the CPU-rasterised texture. A fade then reuses
+        + * one texture for all 255 opacity steps rather than rasterising and uploading
+        + * a new one per step per element. */
+        +static lv_opa_t * cached_dsc_opa(const lv_draw_task_t * t, draw_dsc_key_t * key)
+        +{
+        +    switch(t->type) {
+        +        case LV_DRAW_TASK_TYPE_FILL:       return &key->fill.opa;
+        +        case LV_DRAW_TASK_TYPE_BORDER:     return &key->border.opa;
+        +        case LV_DRAW_TASK_TYPE_BOX_SHADOW: return &key->box_shadow.opa;
+        +        case LV_DRAW_TASK_TYPE_LABEL:      return &key->label.opa;
+        +        case LV_DRAW_TASK_TYPE_ARC:        return &key->arc.opa;
+        +        case LV_DRAW_TASK_TYPE_LINE:       return &key->line.opa;
+        +        case LV_DRAW_TASK_TYPE_TRIANGLE:   return &key->triangle.opa;
+        +        default:                           return NULL;
+        +    }
+        +}
+         
+         /**********************
+          *      MACROS
+        @@ -137,8 +178,8 @@
+             draw_opengles_unit->base_unit.dispatch_cb = dispatch;
+             draw_opengles_unit->base_unit.evaluate_cb = evaluate;
+             draw_opengles_unit->base_unit.name = "OPENGLES";
+        -    draw_opengles_unit->texture_cache = lv_cache_create(&lv_cache_class_lru_rb_count,
+        -    sizeof(cache_data_t), LV_DRAW_OPENGLES_TEXTURE_CACHE_COUNT, (lv_cache_ops_t) {
+        +    draw_opengles_unit->texture_cache = lv_cache_create(&lv_cache_class_lru_rb_size,
+        +    sizeof(cache_data_t), LV_DRAW_OPENGLES_TEXTURE_CACHE_BYTES, (lv_cache_ops_t) {
+                 .compare_cb = (lv_cache_compare_cb_t)opengles_texture_cache_compare_cb,
+                 .create_cb = (lv_cache_create_cb_t)opengles_texture_cache_create_cb,
+                 .free_cb = (lv_cache_free_cb_t)opengles_texture_cache_free_cb,
+        @@ -164,6 +205,7 @@
+             if(g_unit->blur_pass_texture != 0) {
+                 GL_CALL(glDeleteTextures(1, &g_unit->blur_pass_texture));
+             }
+        +    aera_layer_pool_flush();
+             lv_cache_destroy(g_unit->texture_cache, g_unit);
+             if(g_unit->framebuffer != 0) {
+                 GL_CALL(glBindFramebuffer(GL_FRAMEBUFFER, 0));
+        @@ -181,6 +223,73 @@
+          *   STATIC FUNCTIONS
+          **********************/
+         
+        +/* ===== AERA lite additions: every switch can be set to 0 in lv_conf.h ===== */
+        +#ifndef AERA_LITE_NO_BLUR
+        +#define AERA_LITE_NO_BLUR 1        /* swallow backdrop blur tasks */
+        +#endif
+        +#ifndef AERA_LITE_NO_SHADOW
+        +#define AERA_LITE_NO_SHADOW 1      /* skip box shadows (CPU gaussian blur) */
+        +#endif
+        +#ifndef AERA_LITE_NO_GRADIENT
+        +#define AERA_LITE_NO_GRADIENT 1    /* fills with gradients become solid */
+        +#endif
+        +#ifndef AERA_LITE_LAYER_POOL
+        +#define AERA_LITE_LAYER_POOL 1     /* reuse offscreen layer textures instead of alloc/free per frame */
+        +#endif
+        +
+        +#define AERA_LAYER_POOL_SIZE 4     /* worst case about 4 full-screen textures kept alive */
+        +typedef struct {
+        +    unsigned int tex;
+        +    int32_t w;
+        +    int32_t h;
+        +} aera_pool_item_t;
+        +static aera_pool_item_t aera_pool[AERA_LAYER_POOL_SIZE];
+        +static unsigned int aera_pool_evict;
+        +
+        +static unsigned int aera_layer_tex_acquire(int32_t w, int32_t h)
+        +{
+        +#if AERA_LITE_LAYER_POOL
+        +    for(int i = 0; i < AERA_LAYER_POOL_SIZE; i++) {
+        +        if(aera_pool[i].tex != 0 && aera_pool[i].w == w && aera_pool[i].h == h) {
+        +            unsigned int tex = aera_pool[i].tex;
+        +            aera_pool[i].tex = 0;
+        +            return tex;   /* contents are stale; dispatch() clears it */
+        +        }
+        +    }
+        +#endif
+        +    /* Only real allocations are counted in the layer stats. */
+        +    g_stats.layer_allocs++;
+        +    g_stats.layer_kb += (uint32_t)(((int64_t)w * h * 4) / 1024);
+        +    return create_texture(w, h, NULL);
+        +}
+        +
+        +static void aera_layer_tex_release(unsigned int tex, int32_t w, int32_t h)
+        +{
+        +    if(tex == 0) return;
+        +#if AERA_LITE_LAYER_POOL
+        +    for(int i = 0; i < AERA_LAYER_POOL_SIZE; i++) {
+        +        if(aera_pool[i].tex == 0) {
+        +            aera_pool[i].tex = tex; aera_pool[i].w = w; aera_pool[i].h = h;
+        +            return;
+        +        }
+        +    }
+        +    unsigned int v = aera_pool_evict++ % AERA_LAYER_POOL_SIZE;
+        +    GL_CALL(glDeleteTextures(1, &aera_pool[v].tex));
+        +    aera_pool[v].tex = tex; aera_pool[v].w = w; aera_pool[v].h = h;
+        +#else
+        +    GL_CALL(glDeleteTextures(1, &tex));
+        +#endif
+        +}
+        +
+        +static void aera_layer_pool_flush(void)
+        +{
+        +    for(int i = 0; i < AERA_LAYER_POOL_SIZE; i++) {
+        +        if(aera_pool[i].tex != 0) GL_CALL(glDeleteTextures(1, &aera_pool[i].tex));
+        +        aera_pool[i].tex = 0;
+        +    }
+        +}
+        +/* ===== end AERA lite additions ===== */
+        +
+         static bool opengles_texture_cache_create_cb(cache_data_t * cached_data, void * user_data)
+         {
+             LV_PROFILER_DRAW_BEGIN;
+        @@ -268,7 +377,7 @@
+                 int32_t w = lv_area_get_width(&layer->buf_area);
+                 int32_t h = lv_area_get_height(&layer->buf_area);
+         
+        -        texture = create_texture(w, h, NULL);
+        +        texture = aera_layer_tex_acquire(w, h);
+                 layer->user_data = (void *)(uintptr_t)texture;
+         
+                 /* Transform/opacity layers do not necessarily paint every texel.
+        @@ -323,6 +432,7 @@
+         {
+             LV_PROFILER_DRAW_BEGIN;
+             lv_draw_task_t * task = u->task_act;
+        +    const uint32_t miss_start_us = now_us();
+         
+             lv_layer_t dest_layer;
+             lv_layer_init(&dest_layer);
+        @@ -365,6 +475,9 @@
+                         rect_dsc.base.user_data = (void *)(uintptr_t)1;
+                         rect_dsc.bg_color = fill_dsc->color;
+                         rect_dsc.bg_grad = fill_dsc->grad;
+        +#if AERA_LITE_NO_GRADIENT
+        +                rect_dsc.bg_grad.dir = LV_GRAD_DIR_NONE;
+        +#endif
+                         rect_dsc.radius = fill_dsc->radius;
+                         rect_dsc.bg_opa = fill_dsc->opa;
+         
+        @@ -462,6 +575,9 @@
+             cache_data->w = texture_w;
+             cache_data->h = texture_h;
+             cache_data->texture = texture;
+        +    g_stats.misses++;
+        +    g_stats.miss_us += now_us() - miss_start_us;
+        +    g_stats.miss_kb += (uint32_t)(((int64_t)texture_w * texture_h * 4) / 1024);
+         
+             if(obj) {
+                 lv_obj_set_flag(obj, LV_OBJ_FLAG_SEND_DRAW_TASK_EVENTS, original_send_draw_task_event);
+        @@ -524,7 +640,8 @@
+                 GL_CALL(glBindFramebuffer(GL_FRAMEBUFFER, 0));
+             }
+         
+        -    GL_CALL(glDeleteTextures(1, &src_texture));
+        +    aera_layer_tex_release(src_texture, lv_area_get_width(&src_layer->buf_area),
+        +                           lv_area_get_height(&src_layer->buf_area));
+             LV_PROFILER_DRAW_END;
+         }
+         
+        @@ -594,6 +711,9 @@
+         static bool draw_backdrop_blur(lv_draw_opengles_unit_t * u, lv_draw_task_t * t)
+         {
+             if(t->type != LV_DRAW_TASK_TYPE_BLUR) return false;
+        +#if AERA_LITE_NO_BLUR
+        +    return true;
+        +#endif
+             const lv_draw_blur_dsc_t * dsc = (const lv_draw_blur_dsc_t *)t->draw_dsc;
+             if(dsc->blur_radius <= 0) return true;
+         
+        @@ -692,6 +812,19 @@
+             lv_memzero(&data_to_find, sizeof(data_to_find));
+             lv_memcpy(&data_to_find.draw_dsc, live_draw_dsc,
+                       live_draw_dsc->dsc_size);
+        +
+        +    lv_opa_t quad_opa = LV_OPA_COVER;
+        +    bool opa_on_quad = false;
+        +    lv_opa_t * key_opa = cached_dsc_opa(t, &data_to_find.draw_dsc);
+        +    if(key_opa != NULL) {
+        +        quad_opa = *key_opa;
+        +        if(quad_opa == LV_OPA_TRANSP) {
+        +            LV_PROFILER_DRAW_END;
+        +            return;
+        +        }
+        +        *key_opa = LV_OPA_COVER;
+        +        opa_on_quad = true;
+        +    }
+             bool h_flip = false;
+             bool v_flip = false;
+         #if LV_USE_3DTEXTURE
+        @@ -785,6 +918,8 @@
+             /* Cache creation renders with the normalized descriptor and stores that
+              * descriptor in the cache. Restore the live task pointer immediately
+              * afterwards; the task itself is never modified. */
+        +    data_to_find.slot.size = (size_t)data_to_find.w * (size_t)data_to_find.h * 4U;
+        +    g_stats.lookups++;
+             t->draw_dsc = &data_to_find.draw_dsc.base;
+             lv_cache_entry_t * entry_cached = lv_cache_acquire_or_create(u->texture_cache, &data_to_find, u);
+             t->draw_dsc = live_draw_dsc;
+        @@ -820,6 +955,8 @@
+             lv_opa_t render_opa = LV_OPA_COVER;
+             if(gpu_scaled_image && t->type == LV_DRAW_TASK_TYPE_IMAGE)
+                 render_opa = ((lv_draw_image_dsc_t *)live_draw_dsc)->opa;
+        +    else if(opa_on_quad)
+        +        render_opa = quad_opa;
+             const lv_draw_image_dsc_t * live_image_dsc =
+                 t->type == LV_DRAW_TASK_TYPE_IMAGE ? (const lv_draw_image_dsc_t *)live_draw_dsc : NULL;
+             if(gpu_scaled_image && live_image_dsc != NULL &&
+        @@ -869,6 +1006,9 @@
+             lv_draw_task_t * t = u->task_act;
+             t->draw_unit = (lv_draw_unit_t *)u;
+         
+        +#if AERA_LITE_NO_SHADOW
+        +    if(t->type == LV_DRAW_TASK_TYPE_BOX_SHADOW) return;
+        +#endif
+             if(draw_backdrop_blur(u, t)) return;
+         
+             /* the shader-based fill is not working reliably with EGL. */
+        --- a/android_external_lvgl-aera-16.0/src/draw/opengles/lv_draw_opengles.h
+        +++ b/android_external_lvgl-aera-16.0/src/draw/opengles/lv_draw_opengles.h
+        @@ -18,6 +18,7 @@
+         #if LV_USE_DRAW_OPENGLES
+         
+         #include <stdbool.h>
+        +#include <stdint.h>
+         
+         /*********************
+          *      DEFINES
+        @@ -27,10 +28,22 @@
+          *      TYPEDEFS
+          **********************/
+         
+        +typedef struct {
+        +    uint32_t lookups;       /* cached primitives requested */
+        +    uint32_t misses;        /* ...of which had to be CPU-rasterised + uploaded */
+        +    uint32_t miss_us;       /* time spent rasterising/uploading those misses */
+        +    uint32_t miss_kb;       /* texture data uploaded for misses */
+        +    uint32_t layer_allocs;  /* off-screen layer textures created */
+        +    uint32_t layer_kb;      /* ...and their size */
+        +} lv_draw_opengles_stats_t;
+        +
+         /**********************
+          * GLOBAL PROTOTYPES
+          **********************/
+         
+        +/** Copy the counters accumulated since the last call, then reset them. */
+        +void lv_draw_opengles_take_stats(lv_draw_opengles_stats_t * out);
+        +
+         void lv_draw_opengles_init(void);
+         void lv_draw_opengles_deinit(void);
+         
+        --- a/android_external_lvgl-aera-16.0/lv_conf.h
+        +++ b/android_external_lvgl-aera-16.0/lv_conf.h
+        @@ -27,7 +27,7 @@
+         #define LV_USE_DRAW_SW 1
+         #define LV_DRAW_SW_DRAW_UNIT_CNT 1
+         #define LV_DRAW_SW_COMPLEX 1
+        -#define LV_USE_DRAW_SW_COMPLEX_GRADIENTS 1
+        +#define LV_USE_DRAW_SW_COMPLEX_GRADIENTS 0
+         #define LV_DRAW_SW_SHADOW_CACHE_SIZE 0
+         #define LV_DRAW_SW_CIRCLE_CACHE_SIZE 8
+         #define LV_USE_DRAW_SW_ASM LV_DRAW_SW_ASM_NONE
+        @@ -53,6 +53,15 @@
+         #define LV_USE_DRAW_DMA2D 0
+         #define LV_USE_DRAW_OPENGLES 1
+         #define LV_DRAW_OPENGLES_TEXTURE_CACHE_COUNT 128
+        +
+        +/* AERA lite mode: 1 = on (cheaper), 0 = original behaviour. */
+        +#define AERA_LITE_NO_BLUR      1  /* drop backdrop blur (GPU render-pass break + 2 passes each) */
+        +#define AERA_LITE_NO_SHADOW    1  /* drop box shadows (CPU gaussian blur on every miss) */
+        +#define AERA_LITE_NO_GRADIENT  1  /* gradient fills become solid */
+        +#define AERA_LITE_LAYER_POOL   1  /* reuse offscreen layer textures (no alloc/free per frame) */
+        +/* Texture cache is budgeted in bytes (not entry count) so many small labels
+        + * and a few large panels do not evict each other. Lower on 2 GB devices. */
+        +#define LV_DRAW_OPENGLES_TEXTURE_CACHE_BYTES (64 * 1024 * 1024)
+         // LVGL's debug wrapper repeatedly drains glGetError() before and after every
+         // call. Qualcomm's recovery EGL stack can report a persistent error while a
+         // native scanout image is attached, turning that drain loop into a 100% CPU
+        @@ -79,7 +88,7 @@
+         #define LV_USE_MATRIX 1
+         #define LV_DRAW_TRANSFORM_USE_MATRIX 1
+         
+        -#define LV_FONT_MONTSERRAT_14 1
+        +#define LV_FONT_MONTSERRAT_14 0
+         #define LV_FONT_MONTSERRAT_16 1
+         #define LV_FONT_MONTSERRAT_18 1
+         #define LV_FONT_MONTSERRAT_20 1
+        @@ -106,23 +115,23 @@
+         #define LV_USE_CANVAS 1
+         #define LV_USE_CHART 0
+         #define LV_USE_CHECKBOX 1
+        -#define LV_USE_DROPDOWN 1
+        +#define LV_USE_DROPDOWN 0
+         #define LV_USE_IMAGE 1
+         #define LV_USE_IMAGEBUTTON 0
+         #define LV_USE_KEYBOARD 1
+         #define LV_USE_LABEL 1
+         #define LV_USE_LED 0
+         #define LV_USE_LINE 1
+        -#define LV_USE_LIST 1
+        +#define LV_USE_LIST 0
+         #define LV_USE_LOTTIE 0
+         #define LV_USE_MENU 0
+        -#define LV_USE_MSGBOX 1
+        -#define LV_USE_ROLLER 1
+        +#define LV_USE_MSGBOX 0
+        +#define LV_USE_ROLLER 0
+         #define LV_USE_SCALE 0
+         #define LV_USE_SLIDER 1
+        -#define LV_USE_SPAN 1
+        +#define LV_USE_SPAN 0
+         #define LV_USE_SPINBOX 0
+        -#define LV_USE_SPINNER 1
+        +#define LV_USE_SPINNER 0
+         #define LV_USE_SWITCH 1
+         #define LV_USE_TABLE 0
+         #define LV_USE_TABVIEW 0
+        @@ -176,7 +185,7 @@
+         #define LV_USE_GRIDNAV 0
+         #define LV_USE_FRAGMENT 0
+         #define LV_USE_IMGFONT 0
+        -#define LV_USE_OBSERVER 1
+        +#define LV_USE_OBSERVER 0
+         #define LV_USE_IME_PINYIN 0
+         #define LV_USE_FILE_EXPLORER 0
+         #define LV_USE_FONT_MANAGER 0
+        --- a/android_bootable_recovery-aera-16.0/aeraui/core/gpu_renderer.cpp
+        +++ b/android_bootable_recovery-aera-16.0/aeraui/core/gpu_renderer.cpp
+        @@ -12,9 +12,11 @@
+         #include <unistd.h>
+         
+         #include <cstring>
+        +#include <time.h>
+         
+         #include "drivers/opengles/glad/include/glad/egl.h"
+         #include "drivers/opengles/glad/include/glad/gles2.h"
+        +#include "draw/opengles/lv_draw_opengles.h"
+         #include "drivers/opengles/lv_opengles_driver.h"
+         #include "drivers/opengles/lv_opengles_texture.h"
+         #include "drivers/opengles/lv_opengles_texture_private.h"
+        @@ -66,6 +68,60 @@
+         using ImportScanoutBuffer = int (*)(const GRDrmBufferInfo*, gr_surface*);
+         using ReleaseScanoutBuffer = int (*)(gr_surface);
+         
+        +uint64_t NowUs() {
+        +  timespec ts{};
+        +  clock_gettime(CLOCK_MONOTONIC, &ts);
+        +  return static_cast<uint64_t>(ts.tv_sec) * 1000000ULL +
+        +         static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
+        +}
+        +
+        +// Per-second frame timing. Collected always (a few clock reads per frame) and
+        +// logged only while /tmp/aeraui-gpu-stats exists:  adb shell touch it.
+        +//   gap    = end of last present -> start of this one (all CPU-side work)
+        +//   finish = glFinish() (GPU time for the frame)
+        +//   commit = blocking DRM atomic commit (vsync wait)
+        +struct FrameStats {
+        +  uint64_t window_start = 0, last_exit = 0;
+        +  uint32_t frames = 0;
+        +  uint64_t gap = 0, finish = 0, commit = 0;
+        +  uint64_t gap_max = 0, finish_max = 0, commit_max = 0;
+        +
+        +  void Record(uint64_t enter, uint64_t fin, uint64_t exit_us) {
+        +    if (last_exit != 0) {
+        +      const uint64_t g = enter - last_exit;
+        +      gap += g;
+        +      gap_max = g > gap_max ? g : gap_max;
+        +    }
+        +    const uint64_t f = fin - enter;
+        +    const uint64_t c = exit_us - fin;
+        +    finish += f; commit += c;
+        +    finish_max = f > finish_max ? f : finish_max;
+        +    commit_max = c > commit_max ? c : commit_max;
+        +    ++frames;
+        +    last_exit = exit_us;
+        +    if (window_start == 0) window_start = enter;
+        +    if (exit_us - window_start < 1000000ULL) return;
+        +    if (access("/tmp/aeraui-gpu-stats", F_OK) == 0 && frames > 0) {
+        +      lv_draw_opengles_stats_t c_stats{};
+        +      lv_draw_opengles_take_stats(&c_stats);
+        +      const double n = frames;
+        +      __android_log_print(
+        +          ANDROID_LOG_INFO, kLogTag,
+        +          "stats: %u frames | gap %.1f/%.1f ms | finish %.1f/%.1f ms | "
+        +          "commit %.1f/%.1f ms (avg/max) | cache lookups %u miss %u "
+        +          "(%.1f ms, %u KB) | layer allocs %u (%u KB)",
+        +          frames, gap / n / 1000.0, gap_max / 1000.0, finish / n / 1000.0,
+        +          finish_max / 1000.0, commit / n / 1000.0, commit_max / 1000.0,
+        +          c_stats.lookups, c_stats.misses, c_stats.miss_us / 1000.0,
+        +          c_stats.miss_kb, c_stats.layer_allocs, c_stats.layer_kb);
+        +    }
+        +    window_start = exit_us;
+        +    frames = 0;
+        +    gap = finish = commit = gap_max = finish_max = commit_max = 0;
+        +  }
+        +};
+        +FrameStats g_frame_stats;
+        +
+         bool HasExtension(const char* extensions, const char* wanted) {
+           if (extensions == nullptr || wanted == nullptr || *wanted == '\0')
+             return false;
+        @@ -410,6 +466,7 @@
+             if (context_lost) return false;
+           } else draw_failures = 0;
+         
+        +  const uint64_t present_enter_us = NowUs();
+           const unsigned int index = next_buffer_;
+           glBindFramebuffer(GL_FRAMEBUFFER, framebuffers_[index]);
+           glViewport(0, 0, width_, height_);
+        @@ -420,6 +477,7 @@
+           // No additional axis mirroring is required for the final composition.
+           lv_opengles_render_display_texture(display, false, false);
+           glFinish();
+        +  const uint64_t finish_done_us = NowUs();
+           const GLenum present_error = glGetError();
+           if (present_error != GL_NO_ERROR) {
+             static unsigned int failures = 0;
+        @@ -430,6 +488,7 @@
+           }
+           if (gr_drm_present(scanouts_[index]) != 0)
+             return false;
+        +  g_frame_stats.Record(present_enter_us, finish_done_us, NowUs());
+         
+           next_buffer_ = 1U - index;
+           return true;
+        --- a/android_bootable_recovery-aera-16.0/aeraui/core/runner.cpp
+        +++ b/android_bootable_recovery-aera-16.0/aeraui/core/runner.cpp
+        @@ -15,6 +15,8 @@
+         #include <time.h>
+         #include <unistd.h>
+         
+        +#include <limits.h>
+        +
+         #include <algorithm>
+         #include <atomic>
+         #include <condition_variable>
+        @@ -22,6 +24,7 @@
+         #include <mutex>
+         #include <string>
+         #include <thread>
+        +#include <vector>
+         
+         #include <android/log.h>
+         #include <minuitwrp/minui.h>
+        @@ -39,10 +42,6 @@
+         namespace {
+         
+         constexpr char kLogTag[] = "AERA UI";
+        -constexpr char kPrimeMinFrequency[] =
+        -    "/sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq";
+        -constexpr char kPrimeMaxFrequency[] =
+        -    "/sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq";
+         constexpr char kGpuMinPowerLevel[] =
+             "/sys/class/kgsl/kgsl-3d0/min_pwrlevel";
+         constexpr char kGpuPowerLevelCount[] =
+        @@ -114,8 +113,8 @@
+                 // bring-up. Reassert at a low rate while the boot/interaction window
+                 // is active; never write sysfs once per rendered frame.
+                 if (!active_ || now >= next_reassert_ms_) {
+        -            if (cpu_controls_valid_)
+        -                WriteControl(kPrimeMinFrequency, boost_cpu_min_);
+        +            for (const auto& policy : cpu_policies_)
+        +                WriteControl(policy.min_path.c_str(), policy.boost_min);
+                     if (gpu_controls_valid_)
+                         WriteControl(kGpuMinPowerLevel, boost_gpu_level_);
+                     next_reassert_ms_ = now + 500;
+        @@ -129,10 +128,36 @@
+         
+           private:
+             void DiscoverControls() {
+        -        if (!cpu_controls_valid_) {
+        -            cpu_controls_valid_ =
+        -                ReadControl(kPrimeMinFrequency, &original_cpu_min_) &&
+        -                ReadControl(kPrimeMaxFrequency, &boost_cpu_min_);
+        +        if (!cpu_controls_valid_ && prime_affinity_valid_) {
+        +            // Boost the cpufreq policy of each pinned CPU instead of a fixed
+        +            // "policy6", which only exists on some SoC topologies. Cores of
+        +            // one cluster share a policy, so de-duplicate by resolved path.
+        +            const long cpu_count = sysconf(_SC_NPROCESSORS_ONLN);
+        +            for (long cpu = cpu_count - 1; cpu >= 0 && cpu >= cpu_count - 2;
+        +                 --cpu) {
+        +                const std::string dir = "/sys/devices/system/cpu/cpu" +
+        +                                        std::to_string(cpu) + "/cpufreq";
+        +                char resolved[PATH_MAX];
+        +                if (realpath(dir.c_str(), resolved) == nullptr) continue;
+        +                bool duplicate = false;
+        +                for (const auto& known : cpu_policies_)
+        +                    duplicate = duplicate || known.real_dir == resolved;
+        +                if (duplicate) continue;
+        +                CpuPolicy policy;
+        +                policy.real_dir = resolved;
+        +                policy.min_path = dir + "/scaling_min_freq";
+        +                if (ReadControl(policy.min_path.c_str(),
+        +                                &policy.original_min) &&
+        +                    ReadControl((dir + "/cpuinfo_max_freq").c_str(),
+        +                                &policy.boost_min)) {
+        +                    __android_log_print(ANDROID_LOG_INFO, kLogTag,
+        +                                        "CPU boost policy %s: min %s -> %s",
+        +                                        resolved, policy.original_min.c_str(),
+        +                                        policy.boost_min.c_str());
+        +                    cpu_policies_.push_back(std::move(policy));
+        +                }
+        +            }
+        +            cpu_controls_valid_ = !cpu_policies_.empty();
+                 }
+                 if (!gpu_controls_valid_) {
+                     std::string levels;
+        @@ -156,8 +181,8 @@
+                 if (!active_) return;
+                 if (gpu_controls_valid_)
+                     WriteControl(kGpuMinPowerLevel, original_gpu_level_);
+        -        if (cpu_controls_valid_)
+        -            WriteControl(kPrimeMinFrequency, original_cpu_min_);
+        +        for (const auto& policy : cpu_policies_)
+        +            WriteControl(policy.min_path.c_str(), policy.original_min);
+                 if (affinity_valid_)
+                     sched_setaffinity(0, sizeof(original_affinity_),
+                                       &original_affinity_);
+        @@ -167,8 +192,10 @@
+         
+             cpu_set_t original_affinity_{};
+             cpu_set_t prime_affinity_{};
+        -    std::string original_cpu_min_;
+        -    std::string boost_cpu_min_;
+        +    struct CpuPolicy {
+        +        std::string real_dir, min_path, original_min, boost_min;
+        +    };
+        +    std::vector<CpuPolicy> cpu_policies_;
+             std::string original_gpu_level_;
+             std::string boost_gpu_level_;
+             uint64_t deadline_ms_ = 0;
+        --- a/android_bootable_recovery-aera-16.0/aeraui/core/engine.cpp
+        +++ b/android_bootable_recovery-aera-16.0/aeraui/core/engine.cpp
+        @@ -70,6 +70,13 @@
+         // Rendering and DRM presentation consume several milliseconds on dodge. Wake
+         // after 2 ms so the complete pipeline still fits a 120 Hz frame deadline.
+         constexpr uint32_t kFrameIntervalMs = 2;
+        +// Upper bound for the idle wait. ev_get() returns immediately on input, so a
+        +// longer cap only removes useless 500 Hz wakeups (RunFrame polls + LVGL timer);
+        +// lv_timer_handler()'s own return value already schedules animations/refresh.
+        +#ifndef AERA_LITE_IDLE_WAIT_MS
+        +#define AERA_LITE_IDLE_WAIT_MS 8
+        +#endif
+        +constexpr uint32_t kIdleWaitMs = AERA_LITE_IDLE_WAIT_MS;
+         constexpr uint32_t kBufferAlignment = 64;
+         
+         enum class UpdateTask {
+        @@ -714,7 +721,7 @@
+             // scanout buffer. Network workers only consume completed JPEG frames.
+             aera::remote::CaptureAfterRender();
+         #endif
+        -    return std::clamp(next, 1U, kFrameIntervalMs);
+        +    return std::clamp(next, 1U, kIdleWaitMs);
+           }
+         
+           Action TakeAction() {
+        --- a/android_bootable_recovery-aera-16.0/aeraui/components/design.hpp
+        +++ b/android_bootable_recovery-aera-16.0/aeraui/components/design.hpp
+        @@ -445,10 +445,17 @@
+           lv_obj_set_style_shadow_width(slider, 0, LV_PART_KNOB);
+         }
+         
+        +#ifndef AERA_LITE_NO_ENTER_FADE
+        +#define AERA_LITE_NO_ENTER_FADE 1  /* whole-object opacity = offscreen layer per item per frame */
+        +#endif
+         inline void AnimateEnter(lv_obj_t *object, uint32_t delay,
+                                  int32_t distance = 18) {
+           lv_obj_set_style_translate_y(object, distance, 0);
+        +#if !AERA_LITE_NO_ENTER_FADE
+           lv_obj_set_style_opa(object, LV_OPA_40, 0);
+        +#else
+        +  (void)delay;  // only used by the fade animation
+        +#endif
+         
+           lv_anim_t move;
+           lv_anim_init(&move);
+        @@ -462,6 +469,7 @@
+           });
+           lv_anim_start(&move);
+         
+        +#if !AERA_LITE_NO_ENTER_FADE
+           lv_anim_t fade;
+           lv_anim_init(&fade);
+           lv_anim_set_var(&fade, object);
+        @@ -472,6 +480,7 @@
+             lv_obj_set_style_opa(static_cast<lv_obj_t *>(target), value, 0);
+           });
+           lv_anim_start(&fade);
+        +#endif
+         }
+         
+         inline lv_obj_t *Kicker(lv_obj_t *parent, const char *text,
+        AERA_LITE_EOF
+        PATCHES="$PATCHES $RUNNER_TEMP/aera-lite-combined.patch"
+        fi
+
+        if [ "$PIPELINE" = "true" ]; then
+        cat > "$RUNNER_TEMP/aera-pipeline.patch" <<'AERA_PIPELINE_EOF'
+        --- a/android_bootable_recovery-aera-16.0/aeraui/core/gpu_renderer.cpp
+        +++ b/android_bootable_recovery-aera-16.0/aeraui/core/gpu_renderer.cpp
+        @@ -11,9 +11,13 @@
+         #include <dlfcn.h>
+         #include <unistd.h>
+         
+        -#include <cstring>
+        +#include <sched.h>
+         #include <time.h>
+         
+        +#include <atomic>
+        +#include <cstring>
+        +#include <mutex>
+        +
+         #include "drivers/opengles/glad/include/glad/egl.h"
+         #include "drivers/opengles/glad/include/glad/gles2.h"
+         #include "draw/opengles/lv_draw_opengles.h"
+        @@ -78,25 +82,41 @@
+         // Per-second frame timing. Collected always (a few clock reads per frame) and
+         // logged only while /tmp/aeraui-gpu-stats exists:  adb shell touch it.
+         //   gap    = end of last present -> start of this one (all CPU-side work)
+        -//   finish = glFinish() (GPU time for the frame)
+        +//   stall  = time the UI thread sat blocked inside Present(). With pipelined
+        +//            presenting this is the wait for the previous frame to reach the
+        +//            screen; large = GPU/vsync bound, near zero = CPU bound.
+        +//   finish = waiting for the GPU to finish the frame (glFinish or fence)
+         //   commit = blocking DRM atomic commit (vsync wait)
+        +// finish/commit run on the present thread when pipelined, hence the mutex.
+         struct FrameStats {
+        +  std::mutex mutex;
+        +  bool pipelined = false;
+           uint64_t window_start = 0, last_exit = 0;
+           uint32_t frames = 0;
+        -  uint64_t gap = 0, finish = 0, commit = 0;
+        -  uint64_t gap_max = 0, finish_max = 0, commit_max = 0;
+        +  uint64_t gap = 0, stall = 0, finish = 0, commit = 0;
+        +  uint64_t gap_max = 0, stall_max = 0, finish_max = 0, commit_max = 0;
+        +
+        +  static void Max(uint64_t* slot, uint64_t value) {
+        +    if (value > *slot) *slot = value;
+        +  }
+        +
+        +  void AddDevice(uint64_t finish_us, uint64_t commit_us) {
+        +    std::lock_guard<std::mutex> lock(mutex);
+        +    finish += finish_us;
+        +    commit += commit_us;
+        +    Max(&finish_max, finish_us);
+        +    Max(&commit_max, commit_us);
+        +  }
+         
+        -  void Record(uint64_t enter, uint64_t fin, uint64_t exit_us) {
+        +  void Record(uint64_t enter, uint64_t stall_us, uint64_t exit_us) {
+        +    std::lock_guard<std::mutex> lock(mutex);
+             if (last_exit != 0) {
+               const uint64_t g = enter - last_exit;
+               gap += g;
+        -      gap_max = g > gap_max ? g : gap_max;
+        +      Max(&gap_max, g);
+             }
+        -    const uint64_t f = fin - enter;
+        -    const uint64_t c = exit_us - fin;
+        -    finish += f; commit += c;
+        -    finish_max = f > finish_max ? f : finish_max;
+        -    commit_max = c > commit_max ? c : commit_max;
+        +    stall += stall_us;
+        +    Max(&stall_max, stall_us);
+             ++frames;
+             last_exit = exit_us;
+             if (window_start == 0) window_start = enter;
+        @@ -107,21 +127,47 @@
+               const double n = frames;
+               __android_log_print(
+                   ANDROID_LOG_INFO, kLogTag,
+        -          "stats: %u frames | gap %.1f/%.1f ms | finish %.1f/%.1f ms | "
+        -          "commit %.1f/%.1f ms (avg/max) | cache lookups %u miss %u "
+        -          "(%.1f ms, %u KB) | layer allocs %u (%u KB)",
+        -          frames, gap / n / 1000.0, gap_max / 1000.0, finish / n / 1000.0,
+        -          finish_max / 1000.0, commit / n / 1000.0, commit_max / 1000.0,
+        -          c_stats.lookups, c_stats.misses, c_stats.miss_us / 1000.0,
+        -          c_stats.miss_kb, c_stats.layer_allocs, c_stats.layer_kb);
+        +          "stats[%s]: %u frames | gap %.1f/%.1f ms | stall %.1f/%.1f ms | "
+        +          "finish %.1f/%.1f ms | commit %.1f/%.1f ms (avg/max) | cache "
+        +          "lookups %u miss %u (%.1f ms, %u KB) | layer allocs %u (%u KB)",
+        +          pipelined ? "pipelined" : "serial", frames, gap / n / 1000.0,
+        +          gap_max / 1000.0, stall / n / 1000.0, stall_max / 1000.0,
+        +          finish / n / 1000.0, finish_max / 1000.0, commit / n / 1000.0,
+        +          commit_max / 1000.0, c_stats.lookups, c_stats.misses,
+        +          c_stats.miss_us / 1000.0, c_stats.miss_kb, c_stats.layer_allocs,
+        +          c_stats.layer_kb);
+             }
+             window_start = exit_us;
+             frames = 0;
+        -    gap = finish = commit = gap_max = finish_max = commit_max = 0;
+        +    gap = stall = finish = commit = 0;
+        +    gap_max = stall_max = finish_max = commit_max = 0;
+           }
+         };
+         FrameStats g_frame_stats;
+         
+        +using SetPresentBarrier = void (*)(void (*)(void));
+        +
+        +// minui calls this before exposing the presented surface or blanking the
+        +// panel. It is a plain function pointer, hence the global owner.
+        +std::atomic<GpuRenderer*> g_barrier_owner{nullptr};
+        +void PresentBarrier() {
+        +  if (GpuRenderer* owner = g_barrier_owner.load(std::memory_order_acquire))
+        +    owner->DrainPresent();
+        +}
+        +
+        +// The UI thread is pinned to the fastest cores by the interaction boost, and a
+        +// new thread inherits that mask. The present thread only sleeps and issues one
+        +// ioctl per frame, so keep it on the other cores and leave the fast ones to
+        +// the UI thread. Best effort: ignored on small core counts or on failure.
+        +void MoveToSmallCores() {
+        +  const long cpus = sysconf(_SC_NPROCESSORS_CONF);
+        +  if (cpus < 4) return;
+        +  cpu_set_t set;
+        +  CPU_ZERO(&set);
+        +  for (long cpu = 0; cpu < cpus - 2; ++cpu) CPU_SET(cpu, &set);
+        +  sched_setaffinity(0, sizeof(set), &set);
+        +}
+        +
+         bool HasExtension(const char* extensions, const char* wanted) {
+           if (extensions == nullptr || wanted == nullptr || *wanted == '\0')
+             return false;
+        @@ -405,6 +451,68 @@
+           }
+         
+           glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        +  // Pipelined presenting needs GPU fences, the minui barrier hook and a
+        +  // working thread. Anything missing falls back to the serial path, which is
+        +  // the previous behaviour. `touch /tmp/aeraui-no-pipeline` forces it.
+        +  const char* pipeline_state = "off (serial present)";
+        +  auto set_barrier = reinterpret_cast<SetPresentBarrier>(
+        +      dlsym(RTLD_DEFAULT, "gr_drm_set_present_barrier"));
+        +  if (access("/tmp/aeraui-no-pipeline", F_OK) == 0) {
+        +    pipeline_state = "off (/tmp/aeraui-no-pipeline)";
+        +  } else if (!GLAD_EGL_KHR_fence_sync || eglCreateSyncKHR == nullptr ||
+        +             eglClientWaitSyncKHR == nullptr || eglDestroySyncKHR == nullptr) {
+        +    pipeline_state = "off (no EGL_KHR_fence_sync)";
+        +  } else if (set_barrier == nullptr) {
+        +    pipeline_state = "off (minui has no present barrier)";
+        +  } else {
+        +    const EGLDisplay display = static_cast<EGLDisplay>(egl_display_);
+        +    const bool started = pipeline_.Start(
+        +        [display](const PresentPipeline::Job& job) -> bool {
+        +          // Wait for the GPU, then make the blocking commit. Neither needs the
+        +          // GL context, which stays on the UI thread.
+        +          const uint64_t begin = NowUs();
+        +          bool ok = true;
+        +          EGLSyncKHR sync = static_cast<EGLSyncKHR>(job.sync);
+        +          if (sync != EGL_NO_SYNC_KHR) {
+        +            ok = false;
+        +            for (int slice = 0; slice < 6 && !ok; ++slice) {
+        +              const EGLint status =
+        +                  eglClientWaitSyncKHR(display, sync, 0, 500000000ULL);
+        +              if (status == EGL_CONDITION_SATISFIED_KHR) {
+        +                ok = true;
+        +              } else if (status != EGL_TIMEOUT_EXPIRED_KHR) {
+        +                break;
+        +              }
+        +            }
+        +            eglDestroySyncKHR(display, sync);
+        +            if (!ok)
+        +              __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+        +                                  "GPU fence wait failed; frame skipped");
+        +          }
+        +          const uint64_t gpu_done = NowUs();
+        +          if (ok && gr_drm_present(static_cast<gr_surface>(job.surface)) != 0) {
+        +            static unsigned int failures = 0;
+        +            if (++failures == 1 || failures % 120 == 0)
+        +              __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+        +                                  "DRM commit failed (%u so far)", failures);
+        +            ok = false;
+        +          }
+        +          g_frame_stats.AddDevice(gpu_done - begin, NowUs() - gpu_done);
+        +          return ok;
+        +        },
+        +        MoveToSmallCores);
+        +    if (started) {
+        +      g_barrier_owner.store(this, std::memory_order_release);
+        +      set_barrier(&PresentBarrier);
+        +      pipeline_state = "on (fence + present thread)";
+        +    } else {
+        +      pipeline_state = "off (thread did not start)";
+        +    }
+        +  }
+        +  g_frame_stats.pipelined = pipeline_.running();
+        +  __android_log_print(ANDROID_LOG_INFO, kLogTag, "present pipelining: %s",
+        +                      pipeline_state);
+        +
+           ready_ = true;
+           __android_log_print(
+               ANDROID_LOG_INFO, kLogTag,
+        @@ -467,6 +575,19 @@
+           } else draw_failures = 0;
+         
+           const uint64_t present_enter_us = NowUs();
+        +
+        +  // The buffer drawn into below was on screen until the previous frame's
+        +  // commit completed, so that has to finish first. LVGL already did this
+        +  // frame's CPU drawing before calling us, so this wait overlaps it.
+        +  uint64_t stall_us = 0;
+        +  if (pipeline_.running()) {
+        +    const bool previous_ok = pipeline_.WaitIdle();
+        +    stall_us = NowUs() - present_enter_us;
+        +    if (!previous_ok)
+        +      __android_log_print(ANDROID_LOG_WARN, kLogTag,
+        +                          "previous frame was not presented");
+        +  }
+        +
+           const unsigned int index = next_buffer_;
+           glBindFramebuffer(GL_FRAMEBUFFER, framebuffers_[index]);
+           glViewport(0, 0, width_, height_);
+        @@ -476,6 +597,32 @@
+           // The native scanout and LVGL texture share the panel's portrait orientation.
+           // No additional axis mirroring is required for the final composition.
+           lv_opengles_render_display_texture(display, false, false);
+        +
+        +  if (pipeline_.running()) {
+        +    // Hand the frame to the present thread: a fence marks the end of this
+        +    // frame's GPU work; the thread waits for it and commits.
+        +    EGLSyncKHR sync = eglCreateSyncKHR(static_cast<EGLDisplay>(egl_display_),
+        +                                       EGL_SYNC_FENCE_KHR, nullptr);
+        +    glFlush();  // the fence only signals once the commands reach the GPU
+        +    const GLenum fence_error = glGetError();
+        +    if (sync != EGL_NO_SYNC_KHR && fence_error == GL_NO_ERROR) {
+        +      pipeline_.Submit({sync, scanouts_[index]});
+        +      next_buffer_ = 1U - index;
+        +      g_frame_stats.Record(present_enter_us, stall_us, NowUs());
+        +      return true;
+        +    }
+        +    if (sync != EGL_NO_SYNC_KHR)
+        +      eglDestroySyncKHR(static_cast<EGLDisplay>(egl_display_), sync);
+        +    if (fence_error != GL_NO_ERROR) {
+        +      static unsigned int fence_failures = 0;
+        +      if (++fence_failures == 1 || fence_failures % 120 == 0)
+        +        __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+        +                            "scanout composition error: %#x", fence_error);
+        +      return false;
+        +    }
+        +    // No fence could be created: finish this frame synchronously below.
+        +  }
+        +
+           glFinish();
+           const uint64_t finish_done_us = NowUs();
+           const GLenum present_error = glGetError();
+        @@ -488,7 +635,10 @@
+           }
+           if (gr_drm_present(scanouts_[index]) != 0)
+             return false;
+        -  g_frame_stats.Record(present_enter_us, finish_done_us, NowUs());
+        +  const uint64_t exit_us = NowUs();
+        +  g_frame_stats.AddDevice(finish_done_us - present_enter_us,
+        +                          exit_us - finish_done_us);
+        +  g_frame_stats.Record(present_enter_us, stall_us, exit_us);
+         
+           next_buffer_ = 1U - index;
+           return true;
+        @@ -496,6 +646,15 @@
+         
+         void GpuRenderer::Shutdown() {
+           ready_ = false;
+        +  // The present thread uses the EGL display, so it must be gone before any of
+        +  // it is torn down. Unregister the minui barrier first.
+        +  if (pipeline_.running()) {
+        +    g_barrier_owner.store(nullptr, std::memory_order_release);
+        +    if (auto set_barrier = reinterpret_cast<SetPresentBarrier>(
+        +            dlsym(RTLD_DEFAULT, "gr_drm_set_present_barrier")))
+        +      set_barrier(nullptr);
+        +    pipeline_.Stop();
+        +  }
+           if (egl_display_ != nullptr && egl_context_ != nullptr &&
+               egl_surface_ != nullptr && eglMakeCurrent != nullptr) {
+             eglMakeCurrent(static_cast<EGLDisplay>(egl_display_),
+        --- a/android_bootable_recovery-aera-16.0/aeraui/core/gpu_renderer.hpp
+        +++ b/android_bootable_recovery-aera-16.0/aeraui/core/gpu_renderer.hpp
+        @@ -4,8 +4,13 @@
+          */
+         #pragma once
+         
+        +#include <atomic>
+        +#include <condition_variable>
+         #include <cstdint>
+        +#include <functional>
+         #include <linux/types.h>
+        +#include <mutex>
+        +#include <thread>
+         
+         #include <lvgl.h>
+         #include <minuitwrp/minui.h>
+        @@ -14,6 +19,123 @@
+         
+         namespace aeraui {
+         
+        +// One-deep hand-off of a finished frame to a helper thread.
+        +//
+        +// Waiting for the GPU and for the display's vsync does not use the CPU, but it
+        +// does stop the thread that waits. Doing those waits on the UI thread meant
+        +// LVGL could not begin the next frame until the previous one was on screen, so
+        +// CPU time and GPU/vsync time were added instead of overlapped. The UI thread
+        +// now submits a job and returns; only the next frame's final composition has to
+        +// wait for it (the buffer it draws into stays on screen until the job's commit
+        +// completes).
+        +//
+        +// Rules the caller relies on:
+        +//   * at most one job is in flight; Submit() requires WaitIdle() first
+        +//   * the worker runs on the helper thread, never on the caller's
+        +//   * a failed job is reported once, by the next WaitIdle()
+        +class PresentPipeline {
+        + public:
+        +  struct Job {
+        +    void* sync = nullptr;     // GPU fence for the frame (may be null)
+        +    void* surface = nullptr;  // scanout buffer to commit
+        +  };
+        +  // Runs on the helper thread; false means the frame could not be shown.
+        +  using Worker = std::function<bool(const Job&)>;
+        +
+        +  PresentPipeline() = default;
+        +  PresentPipeline(const PresentPipeline&) = delete;
+        +  PresentPipeline& operator=(const PresentPipeline&) = delete;
+        +  ~PresentPipeline() { Stop(); }
+        +
+        +  bool Start(Worker worker, std::function<void()> on_thread_start = {}) {
+        +    if (thread_.joinable()) return false;
+        +    worker_ = std::move(worker);
+        +    on_start_ = std::move(on_thread_start);
+        +    {
+        +      std::lock_guard<std::mutex> lock(mutex_);
+        +      stop_ = false;
+        +      pending_ = false;
+        +      busy_ = false;
+        +      failed_ = false;
+        +    }
+        +    thread_ = std::thread([this] { Run(); });
+        +    running_.store(true, std::memory_order_release);
+        +    return true;
+        +  }
+        +
+        +  // Finishes a queued job, then joins the thread.
+        +  void Stop() {
+        +    if (!thread_.joinable()) return;
+        +    {
+        +      std::lock_guard<std::mutex> lock(mutex_);
+        +      stop_ = true;
+        +    }
+        +    work_cv_.notify_all();
+        +    thread_.join();
+        +    running_.store(false, std::memory_order_release);
+        +  }
+        +
+        +  bool running() const { return running_.load(std::memory_order_acquire); }
+        +
+        +  // Blocks until the previous job is done. Returns false if it failed (the
+        +  // failure is consumed).
+        +  bool WaitIdle() {
+        +    std::unique_lock<std::mutex> lock(mutex_);
+        +    idle_cv_.wait(lock, [this] { return !busy_; });
+        +    const bool ok = !failed_;
+        +    failed_ = false;
+        +    return ok;
+        +  }
+        +
+        +  // Blocks until nothing is in flight, without consuming a failure. Safe from
+        +  // any thread and when the pipeline was never started.
+        +  void Drain() {
+        +    std::unique_lock<std::mutex> lock(mutex_);
+        +    idle_cv_.wait(lock, [this] { return !busy_; });
+        +  }
+        +
+        +  void Submit(const Job& job) {
+        +    {
+        +      std::lock_guard<std::mutex> lock(mutex_);
+        +      job_ = job;
+        +      pending_ = true;
+        +      busy_ = true;
+        +    }
+        +    work_cv_.notify_one();
+        +  }
+        +
+        + private:
+        +  void Run() {
+        +    if (on_start_) on_start_();
+        +    std::unique_lock<std::mutex> lock(mutex_);
+        +    for (;;) {
+        +      work_cv_.wait(lock, [this] { return pending_ || stop_; });
+        +      if (!pending_) break;
+        +      const Job job = job_;
+        +      pending_ = false;
+        +      lock.unlock();
+        +      const bool ok = worker_(job);
+        +      lock.lock();
+        +      if (!ok) failed_ = true;
+        +      busy_ = false;
+        +      idle_cv_.notify_all();
+        +    }
+        +  }
+        +
+        +  Worker worker_;
+        +  std::function<void()> on_start_;
+        +  std::thread thread_;
+        +  std::mutex mutex_;
+        +  std::condition_variable work_cv_;
+        +  std::condition_variable idle_cv_;
+        +  Job job_;
+        +  bool pending_ = false;
+        +  bool busy_ = false;
+        +  bool stop_ = false;
+        +  bool failed_ = false;
+        +  std::atomic<bool> running_{false};
+        +};
+        +
+         // Owns the recovery-local Adreno EGL context and imports minui's two DRM
+         // scanout buffers. Nothing is linked against the vendor driver: every entry
+         // point is resolved at runtime so the software renderer remains bootable.
+        @@ -28,6 +150,9 @@
+           bool Initialize(int32_t width, int32_t height);
+           lv_display_t* CreateDisplay(int32_t logical_width, int32_t logical_height);
+           bool Present(lv_display_t* display);
+        +  // Waits until every frame handed to the present thread is on screen. No-op
+        +  // when presenting synchronously.
+        +  void DrainPresent() { pipeline_.Drain(); }
+           void Shutdown();
+           bool IsReady() const { return ready_; }
+         
+        @@ -48,6 +173,7 @@
+           int32_t logical_width_ = 0;
+           int32_t logical_height_ = 0;
+           unsigned int next_buffer_ = 0;
+        +  PresentPipeline pipeline_;
+           bool driver_initialized_ = false;
+           bool ready_ = false;
+         };
+        --- a/android_bootable_recovery-aera-16.0/minuitwrp/graphics_drm.cpp
+        +++ b/android_bootable_recovery-aera-16.0/minuitwrp/graphics_drm.cpp
+        @@ -241,6 +241,8 @@
+         static int drm_fd = -1;
+         
+         static bool current_blank_state = true;
+        +// See gr_drm_set_present_barrier() in minui.h.
+        +static void (*present_barrier)(void) = nullptr;
+         static int fb_prop_id;
+         static struct Crtc crtc_res;
+         static struct Connector conn_res;
+        @@ -616,6 +618,8 @@
+         
+           if (blank == current_blank_state)
+             return;
+        +  // Never race a commit that a presenter thread still has in flight.
+        +  if (present_barrier) present_barrier();
+         
+           drmModeAtomicReqPtr atomic_req = drmModeAtomicAlloc();
+           if (!atomic_req) {
+        @@ -1336,7 +1340,12 @@
+         	return 0;
+         }
+         
+        +void gr_drm_set_present_barrier(void (*barrier)(void)) {
+        +	present_barrier = barrier;
+        +}
+        +
+         gr_surface gr_drm_get_presented_surface(void) {
+        +	if (present_barrier) present_barrier();
+         	if (!presented_surface) return nullptr;
+         	if (!presented_surface->base.data && presented_surface->dma_buf_fd >= 0) {
+         		const size_t length =
+        --- a/android_bootable_recovery-aera-16.0/minuitwrp/include/minuitwrp/minui.h
+        +++ b/android_bootable_recovery-aera-16.0/minuitwrp/include/minuitwrp/minui.h
+        @@ -72,6 +72,14 @@
+         #endif
+         int gr_drm_release_imported_scanout_buffer(gr_surface buffer);
+         int gr_drm_present(gr_surface buffer);
+        +// Pipelined presenters register a barrier that returns once every frame they
+        +// handed to another thread has been committed. It runs before the presented
+        +// surface is exposed (screenshots, recorder, remote view) and before the panel
+        +// is blanked, so those never see a frame that is still being drawn or flipped.
+        +#ifdef __cplusplus
+        +extern "C"
+        +#endif
+        +void gr_drm_set_present_barrier(void (*barrier)(void));
+         gr_surface gr_drm_get_presented_surface(void);
+         
+         void gr_color(unsigned char r, unsigned char g, unsigned char b, unsigned char a);
+        AERA_PIPELINE_EOF
+        PATCHES="$PATCHES $RUNNER_TEMP/aera-pipeline.patch"
+        fi
+
+        PATCH_FILES="$PATCHES" python3 "$RUNNER_TEMP/aera_apply_patches.py"
+
+    - name: AERA - disable volume keys (no audio on this device)
+      if: ${{ inputs.nuke_volume_keys }}
+      run: |
+        # runner.cpp AdjustVolume() is what the volume keys call: it writes
+        # /tmp/aera-audio-volume and shows the volume overlay. Replace its body
+        # with a no-op. The Power+Volume Down screenshot chord and the startup
+        # Volume Down check are handled elsewhere and keep working.
+        python3 - <<'PY'
+        import re, sys
+        from pathlib import Path
+
+        f = Path("${{ env.SRC_DIR }}/bootable/recovery/aeraui/core/runner.cpp")
+        s = f.read_text()
+        MARK = "AERA_NO_VOLUME_KEYS_PATCH"
+        if MARK in s:
+            sys.exit(0)
+
+        def fail(msg):
+            print("lines mentioning volume in", f)
+            for i, l in enumerate(s.split("\n"), 1):
+                if "AdjustVolume" in l or "WriteVolume" in l or "ShowVolume" in l:
+                    print(f"  {i}: {l}")
+            sys.exit("::error::" + msg)
+
+        pat = re.compile(
+            r'void AdjustVolume\([^)]*\)\s*\{.*?\n\}\n', re.S)
+        if len(pat.findall(s)) != 1:
+            fail("AdjustVolume() not found exactly once, update the patch")
+
+        stub = ("// " + MARK + ": audio unsupported, volume keys are ignored.\n"
+                "void AdjustVolume(Engine&, InteractionBoost&, HardwareState&, int) {}\n")
+        s = pat.sub(lambda m: stub, s, count=1)
+
+        # WriteVolume must stay referenced or -Werror=unused-function trips.
+        if s.count("WriteVolume(") < 2:
+            fail("WriteVolume() is no longer called anywhere; keep one call")
+        f.write_text(s)
+        print("patched", f)
+        PY
+        grep -n -B1 -A2 "AERA_NO_VOLUME_KEYS_PATCH" "${{ env.SRC_DIR }}/bootable/recovery/aeraui/core/runner.cpp"
+
+    - name: Patch soong to forward GOMEMLIMIT / GOGC
+      run: |
+        # soong_ui builds a sanitized environment for the soong invocation, so
+        # GOMEMLIMIT/GOGC exported in the shell never reach the Go processes.
+        # Forward them so the Go GC stays within the memory limit instead of
+        # getting OOM-killed on the runner.
+        python3 - <<'PYEOF'
+        path = "${{ env.SRC_DIR }}/build/soong/ui/build/soong.go"
+        with open(path, "r") as f:
+            src = f.read()
+        target = "\tinvocationEnv := make(map[string]string)\n"
+        inject = (
+            '\tinvocationEnv := make(map[string]string)\n'
+            '\tfor _, k := range []string{"GOMEMLIMIT", "GOGC"} {\n'
+            '\t\tif v := os.Getenv(k); v != "" {\n'
+            '\t\t\tinvocationEnv[k] = v\n'
+            '\t\t}\n'
+            '\t}\n'
+        )
+        if 'invocationEnv[k] = v' in src:
+            print("soong.go already patched")
+        else:
+            assert target in src, "invocationEnv target not found in soong.go"
+            with open(path, "w") as f:
+                f.write(src.replace(target, inject, 1))
+            print("Patched build/soong/ui/build/soong.go to forward GOMEMLIMIT and GOGC")
+        PYEOF
+
+    - name: Get bootable/recovery commit
+      id: recovery_commit
+      run: |
+        cd "${{ env.SRC_DIR }}/bootable/recovery"
+        COMMIT=$(git rev-parse --short=7 HEAD)
+        echo "commit=$COMMIT" >> $GITHUB_OUTPUT
+        echo "bootable/recovery: $COMMIT"
+
+    - name: Clone device tree
+      run: |
+        git clone --depth=1 "${{ env.DEVICE_TREE_URL }}" \
+          -b "${{ env.DEVICE_TREE_BRANCH }}" \
+          "${{ env.SRC_DIR }}/${{ env.DEVICE_PATH }}"
+
+    - name: Get device tree commit
+      id: devtree_commit
+      run: |
+        cd "${{ env.SRC_DIR }}/${{ env.DEVICE_PATH }}"
+        COMMIT=$(git rev-parse --short=7 HEAD)
+        echo "commit=$COMMIT" >> $GITHUB_OUTPUT
+        echo "device tree: $COMMIT"
+
+    - name: Show system resources
+      run: |
+        echo "CPU cores:"; nproc
+        echo; echo "Memory:"; free -h
+        echo; echo "Swap:"; swapon --show
+        echo; echo "Disk:"; df -h
+
+    - name: Build recovery
+      timeout-minutes: 240
+      run: |
+        set -o pipefail
+        mkdir -p "$GITHUB_WORKSPACE/logs"
+        cd "${{ env.SRC_DIR }}"
+
+        set +e
+        source build/envsetup.sh
+        set -e
+
+        export ALLOW_MISSING_DEPENDENCIES=true
+
+        # Memory limits (GOMEMLIMIT/GOGC are forwarded by the soong.go patch)
+        export _JAVA_OPTIONS="-Xmx4g"
+        export GOMEMLIMIT="12GiB"
+        export GOGC="40"
+
+        # Compiler cache (non-fatal: the build continues without it)
+        if command -v ccache >/dev/null 2>&1; then
+          export USE_CCACHE=1
+          export CCACHE_EXEC="$(command -v ccache)"
+
+          mkdir -p "$CCACHE_DIR"
+
+          if ccache -M "$CCACHE_MAXSIZE" && ccache -z; then
+            echo "Compiler cache enabled: $CCACHE_EXEC"
+          else
+            echo "::warning::ccache initialization failed; continuing without cache."
+            unset USE_CCACHE CCACHE_EXEC
+          fi
+        else
+          echo "::warning::ccache unavailable; continuing without cache."
+          unset USE_CCACHE CCACHE_EXEC
+        fi
+
+        lunch ${{ env.MAKEFILE_NAME }}
+
+        # Leave one core free so the runner stays responsive and avoids OOM
+        JOBS=$(( $(nproc --all) > 2 ? $(nproc --all) - 1 : 1 ))
+        echo "Building with -j${JOBS}"
+
+        # full console output is also kept as an artifact (recovery-build-logs)
+        set +e
+        mka adbd ${{ env.BUILD_TARGET }}image -j"$JOBS" 2>&1 | tee "$GITHUB_WORKSPACE/logs/mka.log"
+        BUILD_STATUS=${PIPESTATUS[0]}
+        set -e
+
+        if [ "$BUILD_STATUS" -ne 0 ]; then
+          echo "Build exited with code $BUILD_STATUS"
+          echo "Recent OOM/kernel kill messages (if any):"
+          sudo dmesg -T | grep -iE 'oom|killed process|out of memory' | tail -n 20 || true
+          exit "$BUILD_STATUS"
+        fi
+
+    - name: Show system resources post-build
+      if: always()
+      run: |
+        echo "Memory:"; free -h
+        echo; echo "Swap:"; swapon --show
+        echo; echo "Disk:"; df -h
+
+    - name: Show compiler cache statistics
+      if: always()
+      run: |
+        mkdir -p "$GITHUB_WORKSPACE/logs"
+        if command -v ccache >/dev/null 2>&1; then
+          echo "=== Compiler cache statistics ==="
+          ccache -s | tee "$GITHUB_WORKSPACE/logs/ccache-stats.txt"
+          echo "=== Compiler cache disk usage ==="
+          du -sh "$CCACHE_DIR" 2>/dev/null || true
+          {
+            echo "### Compiler cache"
+            echo '```'
+            cat "$GITHUB_WORKSPACE/logs/ccache-stats.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Save compiler cache
+      if: success() && steps.ccache_restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ${{ env.MANIFEST_BRANCH }}-sky-ccache
+      continue-on-error: true
+
+    - name: Upload recovery build logs (always)
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: recovery-build-logs
+        path: |
+          logs/
+          ${{ env.SRC_DIR }}/out/error.log
+          ${{ env.SRC_DIR }}/out/verbose.log.gz
+          ${{ env.SRC_DIR }}/out/soong.log
+          ${{ env.SRC_DIR }}/out/build.trace.gz
+          ${{ env.SRC_DIR }}/out/.ninja_log
+        if-no-files-found: ignore
+
+    - name: Verify the flashable zip
+      run: |
+        set +e
+        D="${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}"
+        rc=0
+        shopt -s nullglob
+        for z in "$D"/AERA-R*.zip; do
+          echo "### $(basename "$z"): $(stat -c%s "$z") bytes"
+          if unzip -t "$z" > /tmp/zt.log 2>&1; then
+            echo "### zip integrity: OK"
+          else
+            echo "### zip integrity: CORRUPT"
+            tail -30 /tmp/zt.log
+            rc=1
+          fi
+          ( cd "$(dirname "$z")" && md5sum "$(basename "$z")" | tee "$(basename "$z").md5" )
+        done
+        [ $rc -eq 0 ] || { echo "Flashable zip failed unzip -t"; exit 1; }
+
+    - name: Check the output directory
+      run: ls -l "${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/"
+
+    - name: Upload recovery images as an artifact (in case the release step fails)
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: recovery-images
+        path: |
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.img
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip.md5
+        if-no-files-found: ignore
+
+    - name: Upload to release
+      uses: softprops/action-gh-release@v3
+      with:
+        files: |
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.img
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip.md5
+        fail_on_unmatched_files: false
+        name: ${{ env.DEVICE_NAME }}-${{ env.DEVICE_TREE_BRANCH }}-${{ steps.devtree_commit.outputs.commit }}
+        tag_name: ${{ github.run_id }}
+        body: |
+          Manifest: ${{ env.MANIFEST_BRANCH }}
+          Device: ${{ env.DEVICE_NAME }}
+          Target: ${{ env.BUILD_TARGET }}
+          Lunch: ${{ env.MAKEFILE_NAME }}
+          Device tree branch: ${{ env.DEVICE_TREE_BRANCH }}
+          Device tree commit: [${{ steps.devtree_commit.outputs.commit }}](${{ env.DEVICE_TREE_WEB }}/tree/${{ steps.devtree_commit.outputs.commit }})
+          bootable/recovery commit: [${{ steps.recovery_commit.outputs.commit }}](https://github.com/AERA-Recovery/android_bootable_recovery/tree/${{ steps.recovery_commit.outputs.commit }})
+          Lite UI patch: ${{ inputs.aera_lite_patch }}
+          Pipelined present patch: ${{ inputs.aera_pipeline_patch }}
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  summary:
+    if: ${{ always() }}
+    needs: [recovery]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Job results
+        run: |
+          {
+            echo "## AERA recovery build"
+            echo
+            echo "| job | result |"
+            echo "|---|---|"
+            echo "| recovery | ${{ needs.recovery.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
