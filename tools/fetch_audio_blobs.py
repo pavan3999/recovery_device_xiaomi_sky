@@ -32,7 +32,9 @@ import struct
 import sys
 
 COPY_GLOBS = [
-    ("vendor/bin/hw", ("audio",)),
+    ("vendor/bin/hw", ("audio", "dsp")),
+    ("vendor/bin", ("adsprpc", "adsprpcd")),
+    ("vendor/firmware", ("jsn",)),
     ("vendor/etc/init", ("audio",)),
     # substring match: mixer_paths_wcd937x.xml, audio_effects_sec.xml, ...
     ("vendor/etc", ("audio_effects", "mixer_paths", "audio_policy",
@@ -63,6 +65,7 @@ AUDIO_LIB_PATTERNS = (
     "libtinycompress", "libalsautils", "libeffects", "libfmpal",
     "libkaraokepal", "libaudiocloudctrl", "libbitmlengine",
     "libmediautils_vendor", "libnbaio_mono", "libbluetooth_audio_session",
+    "adsprpc", "libdsp",
     "audio.primary", "audio.bluetooth", "audio.usb", "audio.r_submix",
 )
 
