@@ -30,7 +30,7 @@
 # Firmware directory Path
 # Below macro will be read by uevent and path will
 # be added to search path for firmware loading
-firmware_directories /firmware/ /firmware/image/ /vendor/firmware/ /vendor/firmware/image/ /vendor/firmware_mnt/image/
+firmware_directories /firmware/ /firmware/image/ /vendor/firmware/ /vendor/firmware/image/ /vendor/firmware_mnt/image/ /vendor/dsp/ /vendor/dsp/adsp/
 
 subsystem dma_heap
     devname uevent_devpath
@@ -45,6 +45,11 @@ subsystem mem_buf_vm
 /dev/mhi_*_pipe_4         0660   system     system
 
 /dev/genlock              0666   system     system
+
+# Audio. The recovery domain runs the stock audio HAL, so it needs the ALSA
+# control and PCM nodes to be usable by the audio group.
+/dev/snd/*                0660   system     audio
+/dev/snd/timer            0660   system     audio
 /dev/wlan                 0660   wifi       wifi
 /dev/kgsl                 0666   system     system
 /dev/kgsl-3d0             0666   system     system

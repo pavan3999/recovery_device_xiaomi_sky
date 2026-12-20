@@ -1,0 +1,29 @@
+# Qualcomm audio HAL (HIDL 7.0 IDevicesFactory / IEffectsFactory) for sky.
+#
+# The vendor VINTF manifest already advertises android.hardware.audio@7.0 and
+# android.hardware.audio.effect@7.0 (vendor/etc/vintf/manifest.xml), but the
+# tree shipped neither the service binary nor its libraries. The blobs come
+# from the stock vendor image - see tools/fetch_audio_blobs.py.
+#
+# Runs as u:r:recovery:s0 like the other stock vendor services in this tree,
+# so no vendor sepolicy has to be added to the recovery ramdisk.
+
+# Some stock QTI builds ship the binary as android.hardware.audio.service_64
+# with a plain-name symlink next to it; tools/fetch_audio_blobs.py copies
+# whatever names exist, so keep this path in sync with what it printed.
+service aera-audio-hal /vendor/bin/hw/android.hardware.audio.service
+    class hal
+    user audioserver
+    group audio
+    disabled
+    seclabel u:r:recovery:s0
+    setenv LD_LIBRARY_PATH /vendor/lib64:/vendor/lib64/hw:/system/lib64:/sbin
+    stdio_to_kmsg
+
+# The sound card only exists once machine_dlkm/wcd937x_dlkm are in (they are
+# part of modules.load.recovery), so wait for the control node before the HAL
+# comes up. A failed wait is not fatal: the HAL registers and retries its own
+# backend open.
+on property:twrp.modules.loaded=true
+    wait /dev/snd/controlC0 5
+    start aera-audio-hal

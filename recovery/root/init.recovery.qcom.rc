@@ -46,6 +46,13 @@ on fs
     mkdir /firmware
     mount vfat /dev/block/bootdevice/by-name/modem${ro.boot.slot_suffix} /firmware ro
 
+    # ADSP (audio DSP) firmware. On parrot the adsp images live on their own
+    # partition; it is mounted here so adsp_loader_dlkm can find adsp.mbn and
+    # the boot_adsp write below actually brings the DSP up. Drop these two
+    # lines if `ls /firmware/image` already shows adsp.mbn on your build.
+    mkdir /vendor/dsp 0755 root root
+    mount vfat /dev/block/bootdevice/by-name/dsp${ro.boot.slot_suffix} /vendor/dsp ro
+
 on post-fs
     start vendor.boot-qti
 
