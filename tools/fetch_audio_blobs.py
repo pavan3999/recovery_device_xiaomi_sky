@@ -74,6 +74,11 @@ def allowed_lib(name):
 # a recovery ramdisk does not carry. Skip it unless you actually want offload.
 EXCLUDE = ("c2audio", "libcodec2", "libqc2audio")
 
+# this tree ships its own recovery-seclabel rc for the audio HAL, so the stock
+# one would define a second service for the same binary
+EXCLUDE_RC = ("android.hardware.audio.service_64.rc",
+              "android.hardware.audio.service.rc")
+
 
 def elf_needed(path):
     """Return the DT_NEEDED sonames of an ELF file, or [] if it is not an ELF."""
@@ -178,7 +183,7 @@ def main():
             src = os.path.join(stock, rel_dir, name)
             if not (os.path.isfile(src) or os.path.islink(src)):
                 continue        # e.g. the acdbdata/ directory itself
-            if any(x in name for x in EXCLUDE):
+            if any(x in name for x in EXCLUDE) or name in EXCLUDE_RC:
                 continue
             if any(n in name for n in needles):
                 take(os.path.join(rel_dir, name))
