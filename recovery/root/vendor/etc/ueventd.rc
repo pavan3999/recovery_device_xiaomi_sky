@@ -30,7 +30,7 @@
 # Firmware directory Path
 # Below macro will be read by uevent and path will
 # be added to search path for firmware loading
-firmware_directories /firmware/ /firmware/image/ /vendor/firmware/ /vendor/firmware/image/ /vendor/firmware_mnt/image/ /vendor/dsp/ /vendor/dsp/adsp/
+firmware_directories /vendor/dsp/adsp/ /vendor/dsp/ /firmware/ /firmware/image/ /vendor/firmware/ /vendor/firmware/image/ /vendor/firmware_mnt/image/
 
 subsystem dma_heap
     devname uevent_devpath
