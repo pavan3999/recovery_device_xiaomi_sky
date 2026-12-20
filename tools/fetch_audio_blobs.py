@@ -160,6 +160,8 @@ def main():
 
     def take(rel):
         nonlocal total
+        if rel in copied:
+            return True         # same file matched twice (name + closure)
         src = os.path.join(stock, rel)
         if not os.path.exists(src):
             return False
