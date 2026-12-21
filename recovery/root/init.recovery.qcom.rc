@@ -118,7 +118,7 @@ service aera-graphics-allocator /vendor/bin/hw/vendor.qti.hardware.display.alloc
 # is the only reference for recovery audio on this platform: they must be
 # running before the ADSP boots, otherwise the audio PD (msm/adsp/audio_pd) is
 # never advertised and every PDR lookup returns -6.
-service aera-dspservice /vendor/bin/hw/vendor.qti.hardware.dsp@1.0-service
+service aera-dspservice /vendor/bin/dspservice
     class hal
     disabled
     user system
